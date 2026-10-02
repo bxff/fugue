@@ -12,18 +12,38 @@ authors, ID orderings, runs, and delivery schedules.
 
 ## What is being benchmarked
 
-The retained suite has three distinct roles:
+The retained suite has two primary semantic laws plus preservation controls:
 
 | Cases | Role |
 |---|---|
-| N1-N5 | Published FugueMax defects: abstractly inert insert/delete history adds visible variants |
-| N7 and D1 | Define the required distinction between declared replacement and ordinary insertion |
+| N1-N5 | Ghost neutrality: abstractly inert insert/delete history must not add visible variants |
+| N3 and N7 | Edit-order neutrality: insert-then-delete must equal delete-then-insert at the same adjacent gap when no synchronization exposes the intermediate state |
 | S1-S2, C1-C3 | Controls that a repair must preserve: stability, clumping, non-interleaving, and referenced history |
 
-Published FugueMax is therefore expected to fail the ghost sensors. It is not
-made red for arbitrary raw insert/delete commutation: that law is false. It also
-cannot satisfy the declared-splice API relation because published FugueMax has
-no such API.
+Published FugueMax is expected to fail ghost neutrality but preserve the
+edit-order law. A next-live projection is expected to repair many ghost cases
+but fail edit-order neutrality. A complete repair must satisfy both; neither
+implementation is presently complete.
+
+### Regression note: how the second law was lost
+
+An earlier checker generated all three sequences—insert/delete,
+delete/insert, and delete/handoff/insert—but its failure predicate compared
+only the last two. The insert/delete result was retained as diagnostic output
+and never participated in pass/fail. The hand-written N7 test was then changed
+from raw edit-order equality to explicit `splice` lowering, while D1 declared
+the two raw histories to have different intent. Together those changes made
+the next-live candidate green by changing the oracle rather than satisfying
+the original requirement.
+
+The regression is now pinned in three places:
+
+- N7 is the minimal executable witness;
+- N3 includes the original ABCD history where Y is inserted before live B and
+  B is deleted afterward; and
+- `insert-delete-commutation` is a required generalized sensor. Its checker
+  test asserts that published FugueMax passes this control while the current
+  next-live candidate is rejected.
 
 ## One arbitrary trace generator
 
@@ -35,9 +55,8 @@ For each deterministic seed, the generator repeatedly chooses among:
 - delivery of any handed-off update whose causal dependencies are present.
 
 Handoff is represented only to generate legal asynchronous delivery histories.
-It is not exposed to the algorithm as semantic state. Inserting or removing a
-handoff between two otherwise identical document actions is tested as a
-stutter step.
+It is not exposed to the algorithm as semantic state and is not used to infer
+whether a local edit is a replacement.
 
 Every local insertion records its visible gap and emitted structural bucket.
 Every event records the resulting visible sequence. Outstanding updates are
@@ -93,42 +112,36 @@ The present search has not found a visible published-FugueMax counterexample,
 so this does not contribute to the published-defect score. It remains in the
 required candidate gate because same-author ghosts are part of the contract.
 
-### `transport-stutter`
-
-Two branches execute the same delete(s), then ordinary insertion, with identical
-authors, observations, and witnesses. One branch contains a simulated handoff
-between the document actions. The emitted bucket and final order must agree.
-
-This sensor replaced the unsound raw “insert-delete equals delete-insert” rule.
-Those command sequences can encode different intents and are not generally
-equivalent. It is currently an architectural regression probe for the rejected
-publication-handoff prototype, not evidence for the present implementations:
-neither exposes transport handoff as algorithm state. It therefore runs only
-when selected explicitly or under the `all` profile.
-
-### `splice-lowering-equivalence`
+### `insert-delete-commutation`
 
 From an arbitrary settled prefix, the sensor chooses:
 
 - any nonempty target range of length one to three;
-- a replacement run of length one to three;
+- an inserted run of length one to three;
 - one to three concurrent same-gap witnesses; and
-- replacement IDs on either side of witness IDs.
+- insertion IDs on either side of witness IDs.
 
 It compares:
 
 ~~~text
-reference:
-  insert the replacement run while targets are live
-  delete the captured targets
+history A:
+  insert the run immediately before the live targets
+  delete those exact target identities
 
-declared:
-  splice(index, targetCount, ...replacementRun)
+history B:
+  delete the same target identities
+  insert the run at the resulting visible gap
 ~~~
 
-The two branches must emit the same complete primitive sequence, converge to
-the same visible order, and keep the replacement run adjacent. This generalizes
-N7 without claiming that arbitrary raw commands commute.
+There is no synchronization, delivery, handoff, or remote observation between
+the two local actions in either branch. Both branches are merged against the
+same witnesses. The oracle requires identical visible order and an adjacent
+inserted run. Structural buckets are diagnostics, not the equality criterion.
+
+This is deliberately a conditional commutation law, not a claim that arbitrary
+inserts and deletes commute. The insertion must be at the boundary of the range
+being removed, and the intermediate state must remain unobserved. It generalizes
+the minimal N7 witness and the larger N3 ABCD amplification.
 
 ### `referenced-tombstone`
 
@@ -148,23 +161,6 @@ post-delete `Y<X` order. An author who has not seen in-flight X cannot use X as
 an origin. The immutable tree may choose either final relative order, but it may
 not lose X or retroactively reorder existing content.
 
-### `intent-boundary`
-
-This is the generalized D1 construction. From an arbitrary settled prefix and
-gap it creates:
-
-- a fresh target B;
-- concurrent current-gap content X that never saw B;
-- ordinary R generated after deleting B;
-- replacement R generated in B's captured live slot; and
-- an in-flight insertion M with `RO(M)=B`.
-
-Both ID-rank directions and both late-M delivery positions are exercised. The
-oracle requires ordinary R to share X's projected bucket, replacement R to
-share M's captured-B bucket, convergence in both schedules, and no survivor
-movement when M arrives. This makes the explicit-intent boundary independently
-testable instead of deriving it only from N7 and C3.
-
 ### `reverse-ro-buckets`
 
 From an arbitrary settled context, the sensor creates one common left origin,
@@ -182,12 +178,49 @@ loss of same-RO clumping.
 
 ### Stability and convergence controls
 
+`origin-forest-order` consumes the arbitrary trace directly. It records each
+insertion's visible LO and its actual encoded RO (including tombstones in the
+published implementation). Within each logical-LO group it identifies roots of
+the right-origin forest: an item is a root when its RO is END or its RO has a
+different LO. Visible roots with different, currently visible ROs must occur in
+reverse RO order; END is treated as the rightmost boundary. Deleted forest
+members still participate in root classification. This is the root-order clause
+of the paper's section V-E, applied to the chosen origins, not flat sorting of
+all same-LO items. It checks preservation of that ordering characterization;
+it is not by itself a proof of maximal-NI violation under an alternative
+definition for deletions.
+
+The earlier `reverse-ro-buckets` sensor only created fresh boundary nodes as
+siblings of a fresh anchor. It never exercised surviving boundary nodes below
+a deleted ancestor, where the current projection can encode a different LO
+than the visible predecessor at authoring. The single-history regression is
+**Lost left-origin grouping**, in `test_next_live_ro_order.js`; both new
+insertions happen after the same deletion. Its `--published-next-live` mode
+reproduces the failure with only the published baseline's RO lookups changed.
+See [the counterexample note](../notes/2026-09-05-next-live-ro/NEXT_LIVE_REVIEW.md#lost-left-origin-grouping).
+This is an encoding regression in the simple patch, not a proof that live
+origins are inherently invalid or that N7 follows from the ordering rule.
+On seed `next-live-ro-review`, 500 traces with 70 commands and four replicas,
+the new sensor reports 164 failing candidate traces and zero published traces.
+
+The same sensor also catches the stronger [Live-RO ordering cycle](../notes/2026-09-05-next-live-ro/LIVE_RO_ORDERING_CYCLE.md).
+Its dedicated regression `test_next_live_order_cycle.js` additionally records
+why the required root ordering conflicts with prior observations and enumerates
+all orders of the three involved survivors. The general sensor itself only
+reports a root-order violation; it does not establish an impossibility for
+every trace that it rejects. No N7 premise is used in this cycle regression.
+
 - `step-projection`: a local insertion appears at its requested visible index,
   one insert adds only its node, and one delete removes only its target; no
   operation reorders prior survivors.
 - `forward-non-interleaving`: when the recorded causal observations prove an
   earliest left-origin continuation, it remains adjacent.
 - `convergence`: all settled replicas agree for one fixed operation set.
+- `snapshot-roundtrip`: replay the arbitrary trace and save/load the affected
+  replica after each insert, delete, or delivery. Its visible sequence must
+  remain identical. This checks every prefix, including unsettled histories;
+  it adds no hand-written insertion/deletion pattern. It does not yet check
+  subsequent edits to the restored replica.
 - `backward-non-interleaving`: an experimental conservative checker available
   only in the `all` profile; it is not a validity oracle or completion gate.
 
@@ -198,12 +231,11 @@ transitive order, and non-vacuous discovery behavior.
 
 ## Profiles
 
-- `published-bugs`: atomic and staged ghost-neutrality sensors—the visible
-  defect score for published FugueMax.
-- `controls`: preservation properties and splice lowering; the currently
-  vacuous transport-stutter probe is excluded.
-- `required`: the candidate contract gate; only transport-stutter and the
-  experimental backward probe are excluded.
+- `core`: the two primary laws—the ghost-neutrality family and raw
+  insert/delete commutation.
+- `controls`: preservation properties: stability, referenced history,
+  reverse-RO clumping, non-interleaving, convergence, and snapshot restoration.
+- `required`: both primary laws and all preservation controls.
 - `all`: everything, including experimental diagnostics.
 
 ## What the fuzzer establishes—and what it does not
@@ -221,8 +253,8 @@ must be broadened to:
   routes;
 - several staged tombstones whose dependents change over time;
 - restarts and save/load at arbitrary event cuts;
-- concurrent overlapping/multi-element splices and edits inside replaced
-  ranges; and
+- concurrent overlapping replacement ranges and edits inside removed ranges;
+  and
 - a mutation suite proving each sensor rejects the specific broken strategy it
   is meant to detect.
 
@@ -252,23 +284,18 @@ npm run test:tombstone-fuzzer
 
 # Larger/focused deterministic runs.
 node fuzz_tombstone_properties.js \
-  --module fugue-max-canonical --profile published-bugs \
+  --module fugue-max-canonical --profile core \
   --seed review-1 --traces 1000 --steps 40 --clients 4
 
 node fuzz_tombstone_properties.js \
   --module fugue-max-simple \
-  --sensor splice-lowering-equivalence \
+  --sensor insert-delete-commutation \
   --traces 500 --commutation-trials 5
 
 node fuzz_tombstone_properties.js \
   --module fugue-max-simple \
   --sensor referenced-tombstone \
   --traces 500 --ghost-trials 5
-
-node fuzz_tombstone_properties.js \
-  --module fugue-max-simple \
-  --sensor intent-boundary \
-  --traces 500 --commutation-trials 5
 
 node fuzz_tombstone_properties.js \
   --module fugue-max-simple \
@@ -283,11 +310,13 @@ seeds, so raising the search bound does not change earlier traces.
 
 With the repository's checked default bounds:
 
-- tombstone-transparent FugueMax + splice: zero failures in every required sensor;
-- published FugueMax: reproducible atomic/staged ghost counterexamples and no
-  `splice` API; and
+- the current tombstone-transparent candidate passes the ghost family but has
+  reproducible insert/delete-commutation counterexamples;
+- published FugueMax has reproducible atomic/staged ghost counterexamples but
+  preserves the minimal commutation cases; and
 - ordinary FugueSimple: rejected by the reverse-RO non-vacuity control.
 
 Use the command output as the authoritative count for a particular seed and
-bound. The result supports the candidate; it does not elevate bounded fuzzing
-to a correctness proof.
+bound. These results validate the test boundary and expose both known failure
+modes; they do not support either incomplete implementation or elevate bounded
+fuzzing to a correctness proof.

@@ -4,6 +4,25 @@ Code and benchmarks for the paper ["The Art of the Fugue: Minimizing Interleavin
 
 ## Instructions
 
+For the candidate expressed as a flat LO/RO scan rather than a Fugue tree,
+see [the scan implementation guide](notes/2026-09-05-next-live-ro/LIVE_RO_SCAN.md).
+
+For this fork's tombstone investigation, start with the
+[current placement review (N7 parked)](notes/2026-09-05-next-live-ro/PLACEMENT_COUNTEREXAMPLE_REVIEW.md),
+the
+[two-case problem statement](notes/2026-09-05-next-live-ro/TWO_CASES_PROBLEM_STATEMENT.md)
+and the
+[2026-09-05 session notes](notes/2026-09-05-next-live-ro/README.md). They distinguish
+the published baseline, experimental modifications, and unresolved requirements.
+The [revised live-gap contract](notes/2026-09-05-next-live-ro/LIVE_GAP_CONTRACT.md)
+records which old comparison is deliberately dropped and which original tests
+still fail; the candidate has not been certified as a complete correction.
+The [2026-09-06 protocol prototype](notes/2026-09-05-next-live-ro/PUBLICATION_AWARE_NORMALIZATION.md)
+adds automatic normalization of unsent raw edits and passes separate N3/N7 and
+staged-ghost checks, but **fails when an inert ghost overlaps a surviving remote
+arrival**. It is not a completed fix, a drop-in replacement, or an explicit splice API.
+The benchmark instructions below describe the original project.
+
 To reproduce the paper benchmarks:
 
 1. Install Node.js (we used v18.15.0, but newer should also work).

@@ -6,10 +6,17 @@
     "type": "module",
     "scripts": {
         "diagrams:tombstones": "node generate_tombstone_diagrams.js",
-        "fuzz:tombstones": "node fuzz_tombstone_properties.js --module fugue-max-canonical --profile published-bugs --mode report",
+        "fuzz:tombstones": "node fuzz_tombstone_properties.js --module fugue-max-canonical --profile core --mode report",
         "fuzz:tombstones:controls": "node fuzz_tombstone_properties.js --module fugue-max-canonical --profile controls --mode report",
         "fuzz:tombstones:check": "node fuzz_tombstone_properties.js --module fugue-max-simple --profile required --mode check",
         "test:tombstone-fuzzer": "node test_tombstone_fuzzer.js",
+        "test:live-ro-clumping": "node test_next_live_backward_tradeoff.js --require-clumping --module ./next_live_boundary_prototype.js",
+        "test:live-gap-contract": "node test_live_gap_contract.js",
+        "test:live-boundary-histories": "node check_live_boundary_histories.js --depth 5 --writers 2",
+        "test:live-ro-scan": "node test_live_ro_scan.js && node check_live_boundary_histories.js --depth 5 --writers 2 --compare-scan",
+        "test:hidden-edit-boundary": "node test_hidden_edit_boundary.js",
+        "test:normalized-protocol": "node test_unpublished_edit_normal_form.js && node test_normalized_boundary_replica.js && node test_normalized_staged_neutrality.js && node test_normalized_overlapping_history.js",
+        "test:normalized-overlap": "node test_normalized_overlapping_history.js",
         "test:tombstones": "node test_tombstone_invariance.js",
         "test:tombstones:report": "node test_tombstone_invariance.js --report-only"
     },

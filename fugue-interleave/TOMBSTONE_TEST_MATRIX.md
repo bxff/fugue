@@ -1,7 +1,7 @@
 # FugueMax tombstone semantic tests
 
 The executable suite is [`test_tombstone_invariance.js`](./test_tombstone_invariance.js).
-Its twelve cases are visualized in
+Its eleven cases are visualized in
 [`generated/tombstone-tests/index.html`](./generated/tombstone-tests/index.html).
 The independent arbitrary-trace fuzzer, its metamorphic rewrites, deterministic
 replay commands, and conservative structural predicates are documented in
@@ -26,13 +26,26 @@ compared view, retained edits have the same authors and select the same retained
 token or gap between the same retained visible neighbours. No retained edit
 explicitly targets G or an incident gap while G is live. A bad lowering that
 later makes an edit structurally depend on G is the failure, not a premise that
-excludes the trace. The required property is:
+excludes the trace. The first required property is:
 
 ```text
 visible(final(H)) = visible(final(H+G))
 ```
 
-This is subject to five preservation rules:
+The second required property is conditional adjacent edit-order neutrality.
+For a target range `T` and inserted run `Y`, when no synchronization exposes
+the intermediate local state:
+
+```text
+insert Y immediately before T; delete T
+≡
+delete T; insert Y at T's former visible gap
+```
+
+This is not arbitrary command commutation. Both histories remove the same
+target identities and place the same run at the same edit boundary.
+
+These are subject to four preservation rules:
 
 1. Reverse-right-origin clumping must still hold.
 2. A forward continuation `LO(q)=p` must not be split.
@@ -41,9 +54,6 @@ This is subject to five preservation rules:
    addressable. This must remain true when the reference is in flight and the
    delete was already published; it need not remain a barrier for future
    ordinary insertion generation.
-5. Ordinary insertion after deletion and replacement of deleted content are
-   distinct intents. Replacement must be declared and retain the pre-delete
-   slot; ordinary insertion must use the current visible gap.
 
 The suite separates these semantic comparisons from delivery-order
 convergence. Published FugueMax already converges for one fixed operation set;
@@ -78,22 +88,26 @@ This isolates the reverse-RO mechanism with the smallest useful interior
 context. The same visible insertion of `Y` joins a different clump solely
 because hidden `B†` exists.
 
-### N3 — original ABCD figure
+### N3 — original ABCD figure, including edit order
 
 ```text
 A,B,C,D concurrent; B is invisible
 X:(LO=A, RO=C)
 Z:(LO=A, RO=D)
-Y0:(LO=A, RO=end)
-Y1:(LO=A, RO=B†)
+Y0: B absent, then insert Y                -> RO=end
+Y1: B delivered already dead, then Y       -> projected RO=end
+Y2: insert Y before live B, then delete B  -> RO=B
+Y3: delete live B, then insert Y            -> projected RO=end
 
-without B†: AYZXCD
-with B†:    AZXYCD
+current next-live projection:
+Y0/Y1/Y3: AYZXCD
+Y2:       AZXYCD
 ```
 
 N3 is larger than N2 but remains because it exactly reproduces the motivating
 diagram and prevents the minimal reduction from drifting away from the original
-reported defect.
+reported defect. The earlier active test accidentally omitted Y2, so it tested
+only ghost delivery and allowed next-live projection to pass.
 
 ### N4 — left-child/right-child routing asymmetry
 
@@ -126,27 +140,26 @@ still failing when several invisible boundaries must be neutralized.
 
 ## Regressions for proposed simple fixes
 
-### N7 — declared replacement preserves the live slot
+### N7 — minimal adjacent insert/delete commutation
 
 ```text
 shared visible state: A Y B
 M inserted in (Y,B): LO(M)=Y, RO(M)=B
 
-reference lowering: insert C in (Y,B), then delete B
-                    LO(C)=Y, RO(C)=B
-declared lowering:  splice(index(B), 1, C)
-                    captures the same live (Y,B) slot
+history 1: insert C in (Y,B), then delete B
+           LO(C)=Y, RO(C)=B
+history 2: delete B, then insert C at B's former gap
+           next-live LO(C)=Y, RO(C)=end
 ```
 
-For each fixed sender assignment, both lowerings must agree. With `M<C` the
-result is `AYMC`; with `C<M` it is `AYCM`. This preserves exact-RO clumping
-without making ordinary post-delete insertion depend on B†.
+For each fixed sender assignment, both raw histories must agree. With `M<C`,
+the current projection produces `AYMC` versus `AYCM`; reversing the IDs ensures
+the test is not accidentally pinned to one tie-break direction.
 
 The generalized checker varies the arbitrary settled prefix, selected target
-range, replacement run, one to three concurrent witnesses, and both relative ID
-directions. It compares the declared API with the canonical insert-before-delete
-lowering—not arbitrary raw command orders. A transport handoff is separately
-tested as an irrelevant stutter step.
+range, inserted run, one to three concurrent witnesses, and both relative ID
+directions. It compares the two raw local edit orders directly. No splice or
+transport metadata participates in the oracle.
 
 ### S1 — deletion cannot re-sort surviving siblings
 
@@ -207,56 +220,56 @@ origin. C3 requires survival, convergence, and stepwise stability; it does not
 invent a universal Y-before-Z rule. Transport handoff is not part of the
 semantic premise.
 
-### D1 — ordinary insertion is not inferred replacement
-
-```text
-shared AB
-X sees only A: X:(LO=A, RO=END)
-D deletes B, then ordinarily inserts R after A
-M saw live B: M:(LO=A, RO=B), still in flight
-IDs M < R < X
-```
-
-D cannot know whether M exists. Ordinary R uses the current visible gap
-`(A,END)` and gives `ARX`, then `ARXM` when M arrives. Declared replacement R
-uses B's captured live slot `(A,B)` and gives `AXR`, then `AXMR`.
-
-The same raw local state cannot determine both immutable coordinates. This case
-rules out the old local-outbox/publication heuristic and explains why `splice`
-is an explicit edit-level operation. Its generalized sensor varies the settled
-prefix and gap, both ID directions, and whether late `RO=B` content arrives
-before or after the ordinary/replacement operation.
-
 ## Current results
 
-| Case | Published FugueMax | Tombstone-transparent projection + splice |
+| Case | Published FugueMax | Current next-live projection |
 |---|:---:|:---:|
 | N1 document-start ghost | fail | pass |
 | N2 interior RO barrier | fail | pass |
-| N3 original ABCD figure | fail | pass |
+| N3 original ABCD figure with all four histories | fail | fail |
 | N4 left/right route | fail | pass |
 | N5 dead chain | fail | pass |
-| N7 declared splice lowering | not applicable (no splice API) | pass |
+| N7 raw adjacent edit-order neutrality | pass | fail |
 | S1 deletion stability | pass | pass |
 | S2 chain deletion stability | pass | pass |
 | C1 reverse-RO clumping | pass | pass |
 | C2 forward continuation | pass | pass |
 | C3 referenced tombstone, parent and RO safety | pass | pass |
-| D1 ordinary insertion versus explicit replacement | differs from chosen ordinary-insert contract | pass |
 
-Published FugueMax fails N1-N5, passes the five preservation controls, has no
-applicable N7 splice operation, and differs from the newly selected ordinary
-insertion contract in D1. Those roles are intentionally not collapsed into one
-pass fraction. Tombstone-transparent FugueMax with explicit splice passes
-12/12. The generalized staged-ghost,
-splice-lowering, reverse-RO, and referenced-tombstone sensors exercise lifecycle
-and structural boundaries beyond the hand-written cases.
+Published FugueMax fails the ghost histories but preserves raw N7. The current
+next-live projection repairs the isolated ghost cases but fails both N7 and the
+previously omitted insert-before-delete branch of N3. The generalized ghost,
+insert/delete-commutation, reverse-RO, and referenced-tombstone sensors exercise
+lifecycle and structural boundaries beyond the hand-written cases.
 
-This is strong finite evidence for the candidate, not an exhaustive correctness
-proof. The formal burden is limited to admissibility/convergence reduction,
-ghost erasure, and splice refinement. Bounded causal enumeration, deeper origin
-chains, restart cuts, concurrent range splices, and mutation testing remain
-engineering evidence to add.
+There is therefore no passing replacement candidate yet. The fuzzer now pins
+both primary laws and explicitly uses the current next-live implementation as a
+known-bad mutation for the commutation sensor.
+
+## Additional implementation regression: Lost left-origin grouping
+
+The standalone [counterexample note](../notes/2026-09-05-next-live-ro/NEXT_LIVE_REVIEW.md#lost-left-origin-grouping)
+and `test_next_live_ro_order.js --published-next-live` preserve a separate
+failure of the simple next-live correction. After deleting B, authors inserting
+X into AC and Y into AD both have LO=A, but the unchanged physical attachment
+rules place them under C and D. The merge is AXCYD, violating reverse-RO root
+ordering over those authored LOs and live ROs. Published FugueMax passes the
+same checker using its original tombstone ROs.
+
+This is kept outside the 11-case semantic table above: it diagnoses loss of
+logical-LO grouping in that concrete patch. It neither rules out a redesigned
+next-live algorithm nor supplies an independent justification for N7.
+
+## Additional semantic counterexample: Live-RO ordering cycle
+
+[Live-RO ordering cycle](../notes/2026-09-05-next-live-ro/LIVE_RO_ORDERING_CYCLE.md) is distinct from the
+representation regression above. In one history, an earlier observation
+requires C<D and a later local insertion requires X<C, while unchanged
+reverse-root ordering on next-live ROs requires D<X. These three relations
+cannot coexist in any implementation. The test is
+`node test_next_live_order_cycle.js`; the existing general origin-forest sensor
+detects the patch's violation and a separate six-permutation check verifies
+the semantic cycle. This is not an N7 test or a proof of N7's necessity.
 
 ## Why the rest was removed
 
@@ -265,9 +278,8 @@ The archived cases fell into one of these categories:
 - convergence-only replays of one operation set;
 - sender-ID mirrors or longer-run extensions of an existing case;
 - disputed universal Era-separation expectations;
-- the former C4 sender-ID swap, because changing author identities is not a
-  semantics-preserving transformation; its valid fixed-ID commuting relation
-  is now covered by N7's fixed-ID splice relation;
+- the former C4 sender-ID swap, whose meaningful fixed-ID relation is covered
+  directly by N7's two raw edit orders and both ID orientations;
 - delete-free performance and benchmark workloads;
 - implementation plumbing for abandoned receiver-walk/RO-shifting designs;
 - randomized property families better evaluated after the semantic oracle is
@@ -275,4 +287,4 @@ The archived cases fell into one of these categories:
 - unrecovered scratch descriptions without enough operations to execute.
 
 They remain useful research provenance in `1a4f60b`, but keeping them in the
-active review obscured the twelve independent obligations above.
+active review obscured the independent obligations above.

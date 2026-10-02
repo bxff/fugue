@@ -39,7 +39,7 @@ const requested = valuesFor("--implementation");
 const implementations = requested.length > 0
   ? requested.map(parseImplementation)
   : [
-      { label: "Tombstone-transparent FugueMax + splice", module: "fugue-max-simple" },
+      { label: "Current next-live candidate", module: "fugue-max-simple" },
       { label: "Published FugueMax", module: "fugue-max-canonical", optional: true },
     ];
 const outputDir = resolve(here, valueFor("--out", "generated/tombstone-tests"));
@@ -751,117 +751,6 @@ function renderAnimationScript() {
     };
   }
 
-  function setupIntentProof(canvas, graph) {
-    const ctx = canvas.getContext('2d');
-    const nodes = new Map(graph.nodes.map(node => [node.id, node]));
-    const color = name => COLORS[name] || COLORS.grey;
-
-    function resize() {
-      const dpr = window.devicePixelRatio || 1;
-      const width = Math.max(520, Math.floor(canvas.getBoundingClientRect().width));
-      const height = Math.round(width * .79);
-      canvas.style.height = height + 'px';
-      if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-        canvas.width = Math.round(width * dpr);
-        canvas.height = Math.round(height * dpr);
-      }
-    }
-
-    function schedule() {
-      requestAnimationFrame(draw);
-    }
-
-    function centerText(value, x, y, size, fill, weight = 650) {
-      ctx.font = weight + ' ' + size + 'px Avenir Next, Avenir, Inter, sans-serif';
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = fill; ctx.fillText(value, x, y);
-    }
-
-    function wrappedText(value, x, y, maxWidth, size, fill, lineHeight) {
-      ctx.font = '650 ' + size + 'px Avenir Next, Avenir, Inter, sans-serif';
-      ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = fill;
-      const words = value.split(/\s+/); const lines = []; let current = '';
-      words.forEach(word => {
-        const next = current ? current + ' ' + word : word;
-        if (current && ctx.measureText(next).width > maxWidth) { lines.push(current); current = word; }
-        else current = next;
-      });
-      if (current) lines.push(current);
-      lines.slice(0, 2).forEach((line, index) => ctx.fillText(line, x, y + index * lineHeight));
-    }
-
-    function tokenString(tokens, x, y, size, fill) {
-      const gap = size * .76; const start = x - (tokens.length - 1) * gap / 2;
-      tokens.forEach((token, index) => {
-        const dead = token.endsWith('†'); const tx = start + index * gap;
-        centerText(bare(token), tx, y, size, dead ? '#929297' : fill, 750);
-        if (dead) {
-          ctx.beginPath(); ctx.moveTo(tx - gap * .36, y); ctx.lineTo(tx + gap * .36, y);
-          ctx.strokeStyle = '#9b9ba0'; ctx.lineWidth = .0024; ctx.stroke();
-          centerText('†', tx + gap * .42, y - size * .38, size * .42, '#9b9ba0', 650);
-        }
-      });
-    }
-
-    function edgeLine(edge, progress, muted = false) {
-      const from = nodes.get(edge.from); const to = nodes.get(edge.to);
-      const ex = from.x + (to.x - from.x) * progress;
-      const ey = from.y + (to.y - from.y) * progress;
-      ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.lineTo(ex, ey);
-      ctx.strokeStyle = muted ? COLORS.edge : color(edge.color);
-      ctx.lineWidth = muted ? .0028 : .0048; ctx.lineCap = 'round';
-      ctx.setLineDash(edge.dashed && !muted ? [.012, .009] : []); ctx.stroke(); ctx.setLineDash([]);
-      if (!muted && edge.label && progress >= .98) {
-        const mx = from.x + (to.x - from.x) * .52;
-        const my = from.y + (to.y - from.y) * .52;
-        const offset = edge.color === 'red' ? -.022 : edge.color === 'blue' ? .022 : .028;
-        centerText(edge.label, mx + offset, my, .0125, color(edge.color), 750);
-      }
-    }
-
-    function stageProgress(stage, elapsed) {
-      return 1;
-    }
-
-    function draw(now) {
-      resize();
-      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = '#222'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.setTransform(canvas.width, 0, 0, canvas.height, 0, 0);
-
-      const elapsed = Infinity;
-      graph.edges.forEach(edge => edgeLine(edge, 1, true));
-      graph.edges.forEach(edge => edgeLine(edge, stageProgress(edge.stage, elapsed), false));
-
-      graph.nodes.forEach(node => {
-        const progress = stageProgress(node.stage, elapsed);
-        const active = progress > 0;
-        const pop = progress > 0 && progress < 1 ? 1 + (1 - progress) * .28 * Math.sin(Math.sqrt(progress) * tau) : 1;
-        ctx.beginPath(); ctx.arc(node.x, node.y, .018 * pop, 0, tau);
-        ctx.fillStyle = active ? color(node.color) : COLORS.grey; ctx.fill();
-        if (node.id === 'FINAL') {
-          centerText('FINAL MERGE', node.x, node.y - .041, .013, COLORS.dim, 800);
-          if (active) {
-            tokenString(node.state, node.x, node.y + .043, .026, COLORS.text);
-            centerText('VALID LINEAR ORDER', node.x, node.y + .082, .013, COLORS.pass, 800);
-          }
-          return;
-        }
-        tokenString(node.state, node.x, node.y + .036, .024, COLORS.text);
-        wrappedText(node.note, node.x, node.y + .058, .22, .0115, COLORS.dim, .015);
-      });
-
-      if (stageProgress(5, elapsed) > .98) {
-        centerText('The two meanings stay stable because R chooses its bucket before late M arrives.', .5, .985, .012, COLORS.dim, 650);
-      }
-    }
-
-    schedule();
-    window.addEventListener('resize', schedule);
-    return () => {
-      window.removeEventListener('resize', schedule);
-    };
-  }
-
   let activeCleanups = [];
   window.renderGraphCase = (root = document, graphCase = window.GRAPH_CASE) => {
     activeCleanups.forEach(cleanup => cleanup());
@@ -872,93 +761,18 @@ function renderAnimationScript() {
       activeCleanups.push(setup(canvas, graphCase.worlds[index], index));
     });
   };
-  let proofCleanups = [];
-  window.renderProofGraphs = (root, graphCase) => {
-    proofCleanups.forEach(cleanup => cleanup());
-    proofCleanups = [];
-    if (!root || !graphCase) return;
-    root.querySelectorAll('canvas[data-intent-proof]').forEach(canvas => {
-      proofCleanups.push(setupIntentProof(canvas, graphCase));
-    });
-  };
   if (window.GRAPH_CASE) window.renderGraphCase(document, window.GRAPH_CASE);
 })();
 `;
-}
-
-function lateROIntentGraphData() {
-  return {
-    nodes: [
-      { id: "AB", x: 0.50, y: 0.07, state: ["A", "B"], note: "shared visible state", stage: 0, color: "shared" },
-      { id: "X", x: 0.16, y: 0.22, state: ["A", "X"], note: "X saw only A · RO=end", stage: 1, color: "blue" },
-      { id: "M", x: 0.84, y: 0.22, state: ["A", "M", "B"], note: "M uses RO=B · still in flight", stage: 1, color: "red" },
-      { id: "O", x: 0.34, y: 0.39, state: ["A", "R", "B†"], note: "ordinary insert after delete · R.RO=end", stage: 2, color: "green" },
-      { id: "S", x: 0.66, y: 0.39, state: ["A", "R", "B†"], note: "declared splice · R.RO=B", stage: 2, color: "purple" },
-      { id: "OP", x: 0.27, y: 0.61, state: ["A", "R", "X"], note: "ordinary prefix before M", stage: 3, color: "white" },
-      { id: "SP", x: 0.73, y: 0.61, state: ["A", "X", "R"], note: "replacement prefix before M", stage: 3, color: "white" },
-      { id: "OF", x: 0.27, y: 0.83, state: ["A", "R", "X", "M"], note: "late M is a pure addition", stage: 4, color: "white" },
-      { id: "FINAL", x: 0.73, y: 0.83, state: ["A", "X", "M", "R"], note: "late M joins captured B bucket", stage: 4, color: "white" },
-    ],
-    edges: [
-      { from: "AB", to: "X", color: "blue", stage: 1 },
-      { from: "AB", to: "M", color: "red", stage: 1 },
-      { from: "AB", to: "O", color: "green", stage: 2 },
-      { from: "AB", to: "S", color: "purple", stage: 2 },
-      { from: "X", to: "OP", color: "blue", stage: 3 },
-      { from: "O", to: "OP", color: "green", stage: 3 },
-      { from: "X", to: "SP", color: "blue", stage: 3 },
-      { from: "S", to: "SP", color: "purple", stage: 3 },
-      { from: "OP", to: "OF", color: "green", stage: 4, label: "preserve R<X" },
-      { from: "M", to: "OF", color: "red", stage: 4 },
-      { from: "SP", to: "FINAL", color: "purple", stage: 4, label: "preserve X<R" },
-      { from: "M", to: "FINAL", color: "red", stage: 4 },
-    ],
-  };
-}
-
-function renderIntentBoundaryGraph() {
-  const graphCase = lateROIntentGraphData();
-  const data = JSON.stringify(graphCase).replaceAll("</", "<\\/");
-  return `
-    <section class="c3-proof c3-graph-proof" id="intent-proof" hidden>
-      <header class="proof-head">
-        <p>WHY EXPLICIT REPLACEMENT INTENT IS NECESSARY</p>
-        <h2>An in-flight RO=B insertion makes bare delete-then-insert ambiguous.</h2>
-        <span>Both branches are stable. They differ because ordinary insertion and replacement intentionally choose different gaps.</span>
-        <div class="proof-cast" aria-label="Characters used in the example">
-          <i><b>B</b> deleted boundary</i><i><b>X</b> end-bucket witness</i><i><b>M</b> late RO=B reference</i><i><b>R</b> inserted or replacement text</i>
-        </div>
-        <div class="publication-key"><b>The replacer cannot know whether M exists.</b> Transport timing cannot resolve that missing intent. A splice captures B's live gap before deletion; an ordinary insertion projects through B†.</div>
-      </header>
-      <div class="unified-proof-graph">
-        <h3>Two declared meanings, each stable under late delivery</h3>
-        <p>Follow ordinary insertion on the left and declared replacement on the right.</p>
-        <canvas data-intent-proof aria-label="Connected graph showing ordinary insertion and explicit replacement under a late right-origin reference"></canvas>
-      </div>
-      <div class="proof-equation" aria-label="Ordinary insertion and replacement use different stable buckets">
-        <span><b>R.RO = end</b><small>ordinary insertion</small></span>
-        <i>→</i>
-        <strong>A R X M</strong>
-        <span><b>R.RO = B</b><small>declared replacement</small></span>
-        <i>→</i>
-        <strong>A X M R</strong>
-      </div>
-      <div class="proof-conclusion">
-        <b>What D1 establishes</b>
-        <span>With identical bare calls and local state, immediate immutable emission cannot infer which meaning was intended while M is unknown. The corrected API carries replacement intent explicitly; handoff, delay, and acknowledgement are never semantic inputs.</span>
-      </div>
-      <script>window.INTENT_PROOF_CASE = ${data};</script>
-    </section>`;
 }
 
 function renderIndex(animationVersion) {
   const reviewCases = canonicalCases;
   const semanticGroups = [
     [["N1", "N2", "N3", "N4", "N5"], "Ghost-history neutrality"],
-    [["N7"], "Replacement semantics"],
+    [["N7"], "Insert/delete commutation"],
     [["S1", "S2"], "Deletion stability"],
     [["C1", "C2", "C3"], "Structural controls"],
-    [["D1"], "Intent boundary"],
   ];
   const semanticNavigation = semanticGroups.map(([ids, label]) => {
     const items = ids.map((id) => reviewCases.find((test) => test.id === id)).filter(Boolean).map((test) => {
@@ -987,9 +801,7 @@ function renderIndex(animationVersion) {
     const failed = results.filter((result) => !result.pass && !result.unsupported && !result.contractDifference).length;
     const unsupported = results.filter((result) => result.unsupported).length;
     const differences = results.filter((result) => result.contractDifference).length;
-    const summary = failed === 0 && unsupported === 0 && differences === 0
-      ? `${passed}/${results.length}`
-      : `${failed} defects · ${unsupported} n/a · ${differences} contract difference`;
+    const summary = `${passed}/${results.length}`;
     return `<tr><th>${escapeXml(implementation.label)} <small>${summary}</small></th>${cells}</tr>`;
   }).join("");
   const executableCaseData = Object.fromEntries(reviewCases.map((test) => [
@@ -1162,7 +974,7 @@ function renderIndex(animationVersion) {
 <body>
   <header class="masthead">
     <h1>Tombstone invariance review</h1>
-    <div class="legend"><span><i class="dot pass"></i> property holds</span><span><i class="dot fail"></i> published defect</span><span><i class="dot different"></i> contract difference</span><span><i class="dot na"></i> not applicable</span></div>
+    <div class="legend"><span><i class="dot pass"></i> property holds</span><span><i class="dot fail"></i> requirement fails</span></div>
   </header>
   <main>
     <div class="matrix-wrap">
@@ -1184,7 +996,6 @@ function renderIndex(animationVersion) {
             <p><span>Expected result</span><b id="case-required"></b></p>
           </div>
         </div>
-${renderIntentBoundaryGraph()}
       </section>
     </div>
   </main>
@@ -1214,9 +1025,6 @@ ${renderIntentBoundaryGraph()}
       ).join('');
       window.GRAPH_CASE = entry;
       window.renderGraphCase(figure, entry);
-      const proof = document.querySelector('#intent-proof');
-      proof.hidden = id !== 'D1';
-      window.renderProofGraphs(proof, id === 'D1' ? window.INTENT_PROOF_CASE : null);
       document.querySelectorAll('[data-case]').forEach(link => link.setAttribute('aria-current', link.dataset.case === id ? 'true' : 'false'));
       if (updateHistory) history.replaceState(null, '', '#' + id);
     };

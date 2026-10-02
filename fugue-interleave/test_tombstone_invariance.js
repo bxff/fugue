@@ -96,14 +96,6 @@ class Doc {
     this.runtime.transact(() => this.list.delete(index, 1));
   }
 
-  splice(index, deleteCount, value) {
-    this.runtime.transact(() => this.list.splice(index, deleteCount, value));
-  }
-
-  get supportsSplice() {
-    return typeof this.list.splice === "function";
-  }
-
   apply(update) {
     this.runtime.receive(update.subarray(0, update.length - 1));
   }
@@ -237,7 +229,10 @@ const cases = [
         const updates = includeGhost
           ? [A, B, C, Bdel, X, Y]
           : [A, C, X, Y];
-        return { value: merge(updates), yOp: y.primitives.at(-1) };
+        return {
+          value: merge(updates),
+          yOp: y.primitives.find((op) => op?.type === "insert"),
+        };
       };
       const absent = world(false);
       const deliveredDead = world(true);
@@ -249,38 +244,69 @@ const cases = [
   },
   {
     id: "N3",
-    name: "original ABCD phantom-barrier figure is neutral",
-    property: "ghost-history neutrality",
-    catches: "The original AYZXCD/AZXYCD report, with two distinct right-origin witnesses.",
+    name: "original ABCD figure is neutral across ghost and edit order",
+    property: "ghost neutrality + insert/delete commutation",
+    catches: "The original AYZXCD/AZXYCD report, including the previously omitted branch where Y is inserted while B is live and B is deleted afterward.",
     diagram: [
       "A,B,C,D concurrent; B† is invisible",
       "X:(LO=A,RO=C), Z:(LO=A,RO=D)",
-      "Y0 sees A only: RO=end; Y1 sees A+B†: RO=B†",
-      "required: B† must not move Y across the Z/X clumps",
+      "history 1: B absent; insert Y after A",
+      "history 2: receive B+delete; insert Y after A",
+      "history 3: insert Y before live B; then delete B",
+      "history 4: delete live B; then insert Y",
+      "required: the invisible B and the order of the adjacent local edits must not move Y across the Z/X clumps",
     ],
     run() {
-      const world = (includeGhost) => {
+      const world = (mode) => {
         const a = new Doc("0"); a.insert(0, "A"); const A = a.take();
         const b = new Doc("1"); b.insert(0, "B"); const B = b.take();
-        b.delete(0); const Bdel = b.take();
         const c = new Doc("2"); c.insert(0, "C"); const C = c.take();
         const d = new Doc("3"); d.insert(0, "D"); const D = d.take();
         const x = new Doc("4"); x.applyAll([A, C]); x.insert(1, "X"); const X = x.take();
         const z = new Doc("5"); z.applyAll([A, D]); z.insert(1, "Z"); const Z = z.take();
         const y = new Doc("6"); y.apply(A);
-        if (includeGhost) y.applyAll([B, Bdel]);
-        y.insert(1, "Y"); const Y = y.take();
-        const updates = includeGhost
-          ? [A, B, C, D, Bdel, X, Z, Y]
-          : [A, C, D, X, Z, Y];
-        return { value: merge(updates), yOp: y.primitives.at(-1) };
+        let Y, Bdel;
+        if (mode === "absent") {
+          y.insert(1, "Y"); Y = y.take();
+        } else if (mode === "delivered-dead") {
+          b.delete(0); Bdel = b.take();
+          y.applyAll([B, Bdel]);
+          y.insert(1, "Y"); Y = y.take();
+        } else if (mode === "insert-delete") {
+          y.apply(B);
+          y.insert(1, "Y"); Y = y.take();
+          y.delete(2); Bdel = y.take();
+        } else if (mode === "delete-insert") {
+          y.apply(B);
+          y.delete(1); Bdel = y.take();
+          y.insert(1, "Y"); Y = y.take();
+        } else {
+          throw new Error(`Unknown N3 mode ${mode}`);
+        }
+        const updates = mode === "absent"
+          ? [A, C, D, X, Z, Y]
+          : mode === "insert-delete"
+            ? [A, B, C, D, X, Z, Y, Bdel]
+            : [A, B, C, D, X, Z, Bdel, Y];
+        return {
+          value: merge(updates),
+          yOp: y.primitives.find((op) => op?.type === "insert"),
+        };
       };
-      const absent = world(false);
-      const deliveredDead = world(true);
-      return equalResult(absent.value, deliveredDead.value, [
-        `Y without B: ${shape(absent.yOp)}`,
-        `Y after B+delete: ${shape(deliveredDead.yOp)}`,
-      ]);
+      const histories = [
+        { label: "B absent", ...world("absent") },
+        { label: "B delivered dead", ...world("delivered-dead") },
+        { label: "insert Y, then delete B", ...world("insert-delete") },
+        { label: "delete B, then insert Y", ...world("delete-insert") },
+      ];
+      const pass = histories.every(({ value }) => value === histories[0].value);
+      return predicateResult(
+        pass,
+        "all four observationally equivalent histories have one visible order",
+        histories.map(({ label, value }) => `${label}: ${JSON.stringify(value)}`).join("; "),
+        histories.map(({ label, yOp }) => `${label} · Y: ${shape(yOp)}`),
+        histories.map(({ label, value }) => ({ label, value, pass: value === histories[0].value }))
+      );
     },
   },
   {
@@ -356,46 +382,37 @@ const cases = [
   },
   {
     id: "N7",
-    name: "a declared replacement keeps the pre-edit gap",
-    property: "splice lowering equivalence",
-    catches: "A next-live-only replacement lowering that moves C from B's reverse-RO bucket to the successor bucket.",
+    name: "insert-before-delete and delete-before-insert commute",
+    property: "adjacent edit-order neutrality",
+    catches: "The minimal failure of RO=next-live: C changes from RO=B to RO=end and an unchanged concurrent M exposes AYMC/AYCM.",
     diagram: [
       "shared AYB, with Y inserted in (A,B)",
-      "reference lowering: insert C in (Y,B), then delete B",
-      "declared splice: capture the live (Y,B) gap, insert C there, then tombstone B",
+      "history 1: insert C in (Y,B), then delete B",
+      "history 2: delete B, then insert C at B's former visible position",
       "concurrent M was inserted in (Y,B) while B was alive",
-      "required: for each fixed C/M sender assignment, both lowerings have the same result; transport handoff is irrelevant",
+      "required: for each fixed C/M sender assignment, both raw edit orders have the same visible result",
     ],
     run() {
-      const probe = new Doc("splice-support-probe");
-      if (!probe.supportsSplice) {
-        return {
-          pass: false,
-          unsupported: true,
-          expected: "implementation exposes declared replacement intent",
-          actual: "not applicable: no splice API",
-          details: [],
-          observations: [],
-        };
-      }
-      const world = (useSplice, cSender, mSender) => {
+      const world = (deleteFirst, cSender, mSender) => {
         const base = new Doc("0");
         base.insert(0, "A"); const A = base.take();
         base.insert(1, "B"); const B = base.take();
         const y = new Doc("7"); y.applyAll([A, B]); y.insert(1, "Y"); const Y = y.take();
         const c = new Doc(cSender); c.applyAll([A, B, Y]);
-        let replacement;
-        if (useSplice) {
-          c.splice(2, 1, "C"); replacement = c.take();
+        let C, Bdel;
+        if (deleteFirst) {
+          c.delete(2); Bdel = c.take();
+          c.insert(2, "C"); C = c.take();
         } else {
-          c.insert(2, "C"); const C = c.take();
-          c.delete(3); const Bdel = c.take();
-          replacement = [C, Bdel];
+          c.insert(2, "C"); C = c.take();
+          c.delete(3); Bdel = c.take();
         }
         const m = new Doc(mSender); m.applyAll([A, B, Y]); m.insert(2, "M"); const M = m.take();
         return {
-          value: merge([A, B, Y, ...[replacement].flat(), M]),
-          cOp: c.primitives.find((op) => op?.type === "insert"),
+          value: merge(deleteFirst
+            ? [A, B, Y, Bdel, C, M]
+            : [A, B, Y, C, Bdel, M]),
+          cOp: c.primitives.findLast((op) => op?.type === "insert"),
         };
       };
       const assignments = [
@@ -403,28 +420,27 @@ const cases = [
         { label: "C=3, M=9", cSender: "3", mSender: "9" },
       ].map(({ label, cSender, mSender }) => ({
         label,
-        reference: world(false, cSender, mSender),
-        splice: world(true, cSender, mSender),
+        insertDelete: world(false, cSender, mSender),
+        deleteInsert: world(true, cSender, mSender),
       }));
-      const pass = assignments.every(({ reference, splice }) =>
-        reference.value === splice.value
+      const pass = assignments.every(({ insertDelete, deleteInsert }) =>
+        insertDelete.value === deleteInsert.value
       );
-      const result = predicateResult(
+      return predicateResult(
         pass,
-        "a declared splice equals the canonical insert-before-delete lowering under each fixed sender assignment",
-        assignments.map(({ label, reference, splice }) =>
-          `${label}: reference ${JSON.stringify(reference.value)}, splice ${JSON.stringify(splice.value)}`
+        "insert-then-delete equals delete-then-insert at the same adjacent gap under each fixed sender assignment",
+        assignments.map(({ label, insertDelete, deleteInsert }) =>
+          `${label}: insert/delete ${JSON.stringify(insertDelete.value)}, delete/insert ${JSON.stringify(deleteInsert.value)}`
         ).join("; "),
-        assignments.flatMap(({ label, reference, splice }) => [
-          `${label} reference C: ${shape(reference.cOp)}`,
-          `${label} splice C: ${shape(splice.cOp)}`,
+        assignments.flatMap(({ label, insertDelete, deleteInsert }) => [
+          `${label} insert/delete C: ${shape(insertDelete.cOp)}`,
+          `${label} delete/insert C: ${shape(deleteInsert.cOp)}`,
         ]),
-        assignments.flatMap(({ label, reference, splice }) => [
-          { label: `${label} · insert then delete`, value: reference.value, pass: true },
-          { label: `${label} · declared splice`, value: splice.value, pass: reference.value === splice.value },
+        assignments.flatMap(({ label, insertDelete, deleteInsert }) => [
+          { label: `${label} · insert then delete`, value: insertDelete.value, pass: true },
+          { label: `${label} · delete then insert`, value: deleteInsert.value, pass: insertDelete.value === deleteInsert.value },
         ])
       );
-      return result;
     },
   },
   {
@@ -615,62 +631,6 @@ const cases = [
       );
     },
   },
-  {
-    id: "D1",
-    name: "late right-origin reference separates insertion from replacement",
-    property: "explicit-intent boundary",
-    catches: "The impossibility of making every raw delete-then-insert act like replacement while also preserving ghost neutrality, reverse-RO buckets, and insertion stability.",
-    diagram: [
-      "A and B are concurrent root siblings; X sees only A and inserts after it with RO=end",
-      "another author either inserts R before live B then deletes B (declared replacement), or deletes B then performs an ordinary projected insertion",
-      "M was inserted in (A,B) with RO=B but remains in flight until after R and X are visible",
-      "required: neither late M delivery may reorder existing R/X; the two explicit intents deliberately use different buckets",
-    ],
-    run() {
-      const a = new Doc("0-A"); a.insert(0, "A"); const A = a.take();
-      const b = new Doc("9-B"); b.insert(0, "B"); const B = b.take();
-      const x = new Doc("9-X"); x.apply(A); x.insert(1, "X"); const X = x.take();
-      const m = new Doc("0-M"); m.applyAll([A, B]); m.insert(1, "M"); const M = m.take();
-
-      const ordinary = new Doc("5-R"); ordinary.applyAll([A, B]);
-      ordinary.delete(1); const ordinaryDelete = ordinary.take();
-      ordinary.insert(1, "R"); const ordinaryR = ordinary.take();
-
-      const replacement = new Doc("5-R"); replacement.applyAll([A, B]);
-      replacement.insert(1, "R"); const replacementR = replacement.take();
-      replacement.delete(2); const replacementDelete = replacement.take();
-
-      const ordinaryPrefix = merge([A, B, X, ordinaryDelete, ordinaryR]);
-      const ordinaryLate = merge([A, B, X, ordinaryDelete, ordinaryR, M]);
-      const replacementPrefix = merge([A, B, X, replacementR, replacementDelete]);
-      const replacementLate = merge([A, B, X, replacementR, replacementDelete, M]);
-      const pass = ordinaryPrefix === "ARX" && ordinaryLate === "ARXM" &&
-        replacementPrefix === "AXR" && replacementLate === "AXMR" &&
-        ordinaryLate.replace("M", "") === ordinaryPrefix &&
-        replacementLate.replace("M", "") === replacementPrefix;
-      const result = predicateResult(
-        pass,
-        "ordinary insertion stays in the projected end bucket (ARX→ARXM), while declared replacement stays in B's captured bucket (AXR→AXMR); late M reorders neither prefix",
-        `ordinary ${JSON.stringify(ordinaryPrefix)}→${JSON.stringify(ordinaryLate)}; replacement ${JSON.stringify(replacementPrefix)}→${JSON.stringify(replacementLate)}`,
-        [
-          `ordinary R: ${shape(ordinary.primitives.findLast((op) => op?.type === "insert"))}`,
-          `replacement R: ${shape(replacement.primitives.find((op) => op?.type === "insert"))}`,
-          `late M: ${shape(m.primitives.at(-1))}`,
-          `X: ${shape(x.primitives.at(-1))}`,
-        ],
-        [
-          { label: "ordinary · before late M", value: ordinaryPrefix, pass: ordinaryPrefix === "ARX" },
-          { label: "ordinary · after late M", value: ordinaryLate, pass: ordinaryLate === "ARXM" },
-          { label: "replacement · before late M", value: replacementPrefix, pass: replacementPrefix === "AXR" },
-          { label: "replacement · after late M", value: replacementLate, pass: replacementLate === "AXMR" },
-        ]
-      );
-      if (!pass && !(new Doc("d1-splice-probe")).supportsSplice) {
-        result.contractDifference = true;
-      }
-      return result;
-    },
-  },
 ];
 
 // Curation is part of the test specification. Each remaining case contributes
@@ -732,11 +692,6 @@ const decisions = {
     role: "referenced-history control",
     rationale: "B is meaningful because live Z has LO=B. B must remain a valid origin, late Z must remain reachable, and adding Y must not reorder existing survivors. No universal Y-before-Z rule is part of C3.",
   },
-  D1: {
-    decision: "retained",
-    role: "design boundary",
-    rationale: "This is the minimal late-RO proof that raw delete/insert cannot simultaneously mean ordinary insertion and replacement. It justifies explicit splice intent rather than a transport or timing heuristic.",
-  },
 };
 for (const test of cases) Object.assign(test, decisions[test.id]);
 
@@ -791,7 +746,7 @@ const visuals = {
     required: "Removing B† from history must not flip X/Y in the visible result.",
   },
   N3: {
-    question: "Does the original ABCD phantom barrier create AYZXCD versus AZXYCD?",
+    question: "Do ghost history and the order of adjacent insert/delete edits agree in the original ABCD figure?",
     panels: [
       {
         title: "History A — B never existed",
@@ -811,8 +766,28 @@ const visuals = {
           { node: "Y", lo: "A", ro: "B†", note: "same visible intent after A" },
         ],
       },
+      {
+        title: "History C — insert Y, then delete B",
+        state: ["A", "B†", "C", "D"],
+        steps: ["Y sees live B", "insert Y in (A,B)", "delete B without synchronizing between edits"],
+        origins: [
+          { node: "X", lo: "A", ro: "C", note: "same X" },
+          { node: "Z", lo: "A", ro: "D", note: "same Z" },
+          { node: "Y", lo: "A", ro: "B†", note: "B was live when Y was generated" },
+        ],
+      },
+      {
+        title: "History D — delete B, then insert Y",
+        state: ["A", "B†", "C", "D"],
+        steps: ["delete B", "insert Y at B's former visible gap without synchronizing between edits"],
+        origins: [
+          { node: "X", lo: "A", ro: "C", note: "same X" },
+          { node: "Z", lo: "A", ro: "D", note: "same Z" },
+          { node: "Y", lo: "A", ro: "END", note: "next-live projection loses B's slot" },
+        ],
+      },
     ],
-    required: "B† must not move Y across the Z/X clumps; both histories need one visible order.",
+    required: "All four histories need one visible order. In particular, insert Y then delete B must equal delete B then insert Y.",
   },
   N4: {
     question: "Can a tombstone switch the emitted op from a right child of A to a left child of B†?",
@@ -861,7 +836,7 @@ const visuals = {
     required: "Neither the presence nor the length of a dead chain may add a visible order.",
   },
   N7: {
-    question: "Does a declared replacement preserve the pre-edit gap instead of guessing from a later tombstone?",
+    question: "Do insert-then-delete and delete-then-insert preserve the same adjacent gap?",
     panels: [
       {
         title: "History A — insert C before deleting B",
@@ -874,17 +849,17 @@ const visuals = {
         ],
       },
       {
-        title: "History B — one logical splice",
-        state: ["A", "Y", "B"],
-        steps: ["capture the live (Y,B) gap", "insert C", "delete captured B by ID"],
+        title: "History B — delete B before inserting C",
+        state: ["A", "Y", "B†"],
+        steps: ["delete B", "insert C at B's former visible position"],
         origins: [
           { node: "Y", lo: "A", ro: "B†", note: "same shared insertion" },
-          { node: "C", lo: "Y", ro: "B†", note: "splice captures B before deleting it" },
+          { node: "C", lo: "Y", ro: "END", note: "next-live projection changes the bucket" },
           { node: "M", lo: "Y", ro: "B†", note: "same concurrent witness" },
         ],
       },
     ],
-    required: "For each fixed C/M sender assignment, splice and insert-before-delete lowerings agree. Transport timing is not an input.",
+    required: "For each fixed C/M sender assignment, the two raw edit orders must have the same visible result.",
   },
   S1: {
     question: "May deleting a right origin reorder surviving siblings that were already visible?",
@@ -1009,32 +984,6 @@ const visuals = {
     ],
     required: "AYZ and AZY are both valid. Z must survive, existing A/Z order cannot move, and transport handoff cannot change Y's operation.",
   },
-  D1: {
-    question: "Why can bare delete-then-insert not safely mean both ordinary insertion and replacement?",
-    panels: [
-      {
-        title: "Ordinary insertion into the visible projection",
-        state: ["A", "B†", "X"],
-        steps: ["X saw only A: RO=end", "delete B", "ordinary insert R: RO=end", "late M arrives with RO=B"],
-        origins: [
-          { node: "X", lo: "A", ro: "END", note: "already visible end-bucket sibling" },
-          { node: "R", lo: "A", ro: "END", note: "ordinary insertion projects through dead B†" },
-          { node: "M", lo: "A", ro: "B†", note: "in-flight reference created while B was live" },
-        ],
-      },
-      {
-        title: "Declared replacement using the captured gap",
-        state: ["A", "B", "X"],
-        steps: ["capture gap (A,B)", "insert R with RO=B", "delete B", "late M arrives with RO=B"],
-        origins: [
-          { node: "X", lo: "A", ro: "END", note: "end bucket stays before B bucket" },
-          { node: "R", lo: "A", ro: "B†", note: "explicit replacement chooses B's old slot" },
-          { node: "M", lo: "A", ro: "B†", note: "joins the same captured bucket" },
-        ],
-      },
-    ],
-    required: "Ordinary ARX→ARXM and replacement AXR→AXMR are separately stable. The caller must state which intent it means.",
-  },
 };
 
 // Causal graph views mirror the slide notation used in the original report:
@@ -1106,6 +1055,26 @@ const causalGraphs = {
           { actor: "Z", view: ["A", "Z", "D"], from: ["A", "D"], origin: "Z: LO=A, RO=D" },
         ],
       },
+      {
+        title: "Insert Y before live B, then delete B",
+        source: ["A", "B", "C", "D"],
+        annotation: "no synchronization occurs between the two local edits",
+        branches: [
+          { actor: "Y", view: ["A", "Y", "B†"], from: ["A", "B"], origin: "Y: LO=A, RO=B because B was live" },
+          { actor: "X", view: ["A", "X", "C"], from: ["A", "C"], origin: "X: LO=A, RO=C" },
+          { actor: "Z", view: ["A", "Z", "D"], from: ["A", "D"], origin: "Z: LO=A, RO=D" },
+        ],
+      },
+      {
+        title: "Delete live B, then insert Y",
+        source: ["A", "B", "C", "D"],
+        annotation: "same final local edit and no synchronization between the two actions",
+        branches: [
+          { actor: "Y", view: ["A", "Y", "B†"], from: ["A"], origin: "next-live Y: LO=A, RO=end" },
+          { actor: "X", view: ["A", "X", "C"], from: ["A", "C"], origin: "X: LO=A, RO=C" },
+          { actor: "Z", view: ["A", "Z", "D"], from: ["A", "D"], origin: "Z: LO=A, RO=D" },
+        ],
+      },
     ],
   },
   N4: {
@@ -1153,7 +1122,7 @@ const causalGraphs = {
   N7: {
     worlds: [
       {
-        title: "C=9, M=3 · canonical lowering",
+        title: "C=9, M=3 · insert then delete",
         source: ["A", "Y", "B"],
         annotation: "insert C at the live gap, then delete B",
         branches: [
@@ -1162,16 +1131,16 @@ const causalGraphs = {
         ],
       },
       {
-        title: "C=9, M=3 · declared splice",
-        source: ["A", "Y", "B"],
-        annotation: "capture gap (Y,B), insert C there, then delete B by ID",
+        title: "C=9, M=3 · delete then insert",
+        source: ["A", "Y", "B†"],
+        annotation: "delete B first, then insert C at the same visible gap",
         branches: [
-          { actor: "C", view: ["A", "Y", "C", "B†"], from: ["Y", "B"], origin: "C: LO=Y, RO=B from the captured gap" },
+          { actor: "C", view: ["A", "Y", "C", "B†"], from: ["Y"], origin: "next-live C: LO=Y, RO=end" },
           { actor: "M", view: ["A", "Y", "M", "B"], from: ["Y", "B"], origin: "M: LO=Y, RO=B" },
         ],
       },
       {
-        title: "C=3, M=9 · canonical lowering",
+        title: "C=3, M=9 · insert then delete",
         source: ["A", "Y", "B"],
         annotation: "same commands, reversed relative sender order",
         branches: [
@@ -1180,11 +1149,11 @@ const causalGraphs = {
         ],
       },
       {
-        title: "C=3, M=9 · declared splice",
-        source: ["A", "Y", "B"],
-        annotation: "the captured gap is unchanged by sender ordering",
+        title: "C=3, M=9 · delete then insert",
+        source: ["A", "Y", "B†"],
+        annotation: "same histories with the relative C/M sender order reversed",
         branches: [
-          { actor: "C", view: ["A", "Y", "C", "B†"], from: ["Y", "B"], origin: "C: LO=Y, RO=B from the captured gap" },
+          { actor: "C", view: ["A", "Y", "C", "B†"], from: ["Y"], origin: "next-live C: LO=Y, RO=end" },
           { actor: "M", view: ["A", "Y", "M", "B"], from: ["Y", "B"], origin: "M: LO=Y, RO=B" },
         ],
       },
@@ -1285,29 +1254,6 @@ const causalGraphs = {
       },
     ],
     observationIndices: [0, 2],
-  },
-  D1: {
-    worlds: [
-      {
-        title: "Ordinary post-delete insertion",
-        source: ["A", "B", "X"],
-        annotation: "B is dead at R's replica; M is still in flight",
-        branches: [
-          { actor: "R", view: ["A", "R", "B†", "X"], from: ["A"], origin: "ordinary R: LO=A, RO=end" },
-          { actor: "M", view: ["A", "M", "B"], from: ["A", "B"], origin: "late M: LO=A, RO=B" },
-        ],
-      },
-      {
-        title: "Declared replacement splice",
-        source: ["A", "B", "X"],
-        annotation: "R captures (A,B) while B is live; M is still in flight",
-        branches: [
-          { actor: "R", view: ["A", "R", "B†", "X"], from: ["A", "B"], origin: "replacement R: LO=A, RO=B" },
-          { actor: "M", view: ["A", "M", "B"], from: ["A", "B"], origin: "late M: LO=A, RO=B" },
-        ],
-      },
-    ],
-    observationIndices: [1, 3],
   },
 };
 

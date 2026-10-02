@@ -3,11 +3,9 @@
 // This file has one generator: arbitrary legal multi-replica traces containing
 // inserts, deletes, and causally valid deliveries. Sensors consume the trace;
 // they do not generate N1/N2/etc. shapes. The default benchmark contains the
-// filtered visible defects published FugueMax actually fails: atomic-delivery
-// and staged-delivery ghost transformations. Repair-preservation controls are
-// a separate profile, including same-author local ghost neutrality, declared
-// splice lowering, referenced-history preservation, and reverse-RO bucketing
-// over arbitrary settled contexts.
+// two primary semantic laws: invisible insert/delete history is neutral, and
+// adjacent insert/delete edits commute when no synchronization exposes their
+// intermediate state. Repair-preservation controls are a separate profile.
 
 import { pathToFileURL } from "node:url";
 import { CRuntime } from "@collabs/collabs";
@@ -95,20 +93,20 @@ function parseOptions(argv) {
     "ghost-neutrality",
     "staged-ghost-neutrality",
     "local-ghost-neutrality",
-    "transport-stutter",
-    "splice-lowering-equivalence",
-    "intent-boundary",
+    "insert-delete-commutation",
     "referenced-tombstone",
     "reverse-ro-buckets",
+    "origin-forest-order",
     "step-projection",
     "forward-non-interleaving",
     "backward-non-interleaving",
     "convergence",
+    "snapshot-roundtrip",
   ]);
   if (sensor !== null && !sensors.has(sensor)) throw new Error(`Unknown --sensor ${sensor}`);
-  const profile = value("--profile", "published-bugs");
-  if (!new Set(["published-bugs", "controls", "required", "all"]).has(profile)) {
-    throw new Error("--profile must be published-bugs, controls, required, or all");
+  const profile = value("--profile", "core");
+  if (!new Set(["core", "controls", "required", "all"]).has(profile)) {
+    throw new Error("--profile must be core, controls, required, or all");
   }
   const selectedTrace = argv.includes("--trace") ? integer("--trace", 0) : null;
   const expectCounterexample = value("--expect-counterexample", null);
@@ -171,12 +169,6 @@ class Doc {
 
   delete(index) {
     this.runtime.transact(() => this.list.delete(index, 1));
-    return this.takeUpdate();
-  }
-
-  splice(index, deleteCount, values) {
-    if (typeof this.list.splice !== "function") return null;
-    this.runtime.transact(() => this.list.splice(index, deleteCount, ...values));
     return this.takeUpdate();
   }
 
@@ -341,6 +333,7 @@ function generateTrace(ListClass, seed, options) {
     randomCommandCount: 0,
   };
   let tokenCounter = 0;
+  const tokenByID = new Map();
 
   const execute = (command) => {
     const commandIndex = trace.commands.length;
@@ -366,6 +359,20 @@ function generateTrace(ListClass, seed, options) {
     }
     const result = world.local(command);
     command.key = result.update.key;
+    if (command.kind === "insert") {
+      const primitive = extractPrimitive(result.update.bytes);
+      if (primitive?.type === "insert") {
+        const boundary = primitive.side === "L" ? primitive.parent : primitive.rightOrigin;
+        // FugueSimple omits right-side ROs; leave this sensor inapplicable to
+        // those nodes instead of inventing a reference from its visible text.
+        if (boundary !== undefined) {
+          const encodedRO = boundary === null ? END : tokenByID.get(JSON.stringify(boundary));
+          if (encodedRO === undefined) throw new Error("Insertion references an unknown right origin");
+          trace.characters.get(command.token).encodedRightOrigin = encodedRO;
+        }
+        tokenByID.set(JSON.stringify(primitive.id), command.token);
+      }
+    }
     addEvent(trace, commandIndex, command, result, true);
   };
 
@@ -559,6 +566,89 @@ function checkConvergence(trace) {
     finalStates: trace.finalStates,
     expected: "all replicas agree after every generated update is causally delivered",
   });
+}
+
+// Paper section V-E: among siblings in the *logical* LO tree, form a
+// right-origin forest. Only its roots are reverse-sorted by external RO.
+// Preserve the visible LO recorded at authoring; derive RO from the actual
+// insertion payload (which may include a tombstone in published FugueMax).
+// All four compared tokens must be visible, except the END sentinel. Deleted
+// internal forest nodes still count when deciding whether an item is a root.
+function checkOriginForestOrder(trace) {
+  const characters = trace.characters;
+  const isRoot = (character) => {
+    const ro = character?.encodedRightOrigin;
+    return ro !== undefined &&
+      (ro === END || characters.get(ro)?.leftOrigin !== character.leftOrigin);
+  };
+  for (const [actor, events] of trace.logs) {
+    for (const event of events) {
+      const positions = new Map(event.state.map((token, index) => [token, index]));
+      positions.set(END, event.state.length);
+      for (let i = 0; i < event.state.length; i++) {
+        const left = event.state[i];
+        const a = characters.get(left);
+        if (!isRoot(a) || !positions.has(a.encodedRightOrigin)) continue;
+        for (let j = i + 1; j < event.state.length; j++) {
+          const right = event.state[j];
+          const b = characters.get(right);
+          if (!isRoot(b) || a.leftOrigin !== b.leftOrigin ||
+              !positions.has(b.encodedRightOrigin)) continue;
+          if (positions.get(a.encodedRightOrigin) < positions.get(b.encodedRightOrigin)) {
+            return failure("origin-forest-order", trace, {
+              actor,
+              commandIndex: event.commandIndex,
+              left,
+              right,
+              leftOrigin: a.leftOrigin,
+              rightOrigins: [a.encodedRightOrigin, b.encodedRightOrigin],
+              state: event.state,
+              expected: "roots in one logical-LO right-origin forest have descending external right-origin order",
+            });
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// A saved state represents the same operations as its live source. Check every
+// edited/delivered prefix, including those with outstanding concurrent updates.
+// This consumes the arbitrary trace directly; it adds no prescribed edit motif.
+function checkSnapshotRoundTrip(ListClass, trace) {
+  const world = new TraceWorld(ListClass, trace.actorIDs);
+  for (let commandIndex = 0; commandIndex < trace.commands.length; commandIndex++) {
+    const command = trace.commands[commandIndex];
+    if (command.kind === "handoff") {
+      world.handoff(command.actor, command.key);
+      continue;
+    }
+    if (command.kind === "deliver") world.deliver(command.actor, command.key);
+    else world.local(command);
+    const source = world.docs.get(command.actor);
+    const before = source.values;
+    const restored = new Doc(`snapshot-${commandIndex}`, ListClass);
+    let after;
+    let error;
+    try {
+      restored.runtime.load(source.runtime.save());
+      after = restored.values;
+    } catch (caught) {
+      error = String(caught);
+    }
+    if (error !== undefined || !equal(before, after)) {
+      return failure("snapshot-roundtrip", trace, {
+        actor: command.actor,
+        commandIndex,
+        before,
+        after,
+        error,
+        expected: "saving and loading the same operation set preserves the visible sequence",
+      });
+    }
+  }
+  return null;
 }
 
 function executeReplayCommand(world, command, ghostDependent = false) {
@@ -1139,7 +1229,7 @@ function checkReferencedTombstone(ListClass, trace, trialSeed, trialIndex) {
   });
 }
 
-function checkTransportStutter(ListClass, trace, trialSeed, trialIndex) {
+function checkInsertDeleteCommutation(ListClass, trace, trialSeed, trialIndex) {
   const rng = makeRng(trialSeed);
   const { initial, clone } = settledExtension(ListClass, trace);
   if (initial.length === 0) return null;
@@ -1153,11 +1243,14 @@ function checkTransportStutter(ListClass, trace, trialSeed, trialIndex) {
   const successor = targetIndex + deleteCount === initial.length
     ? END
     : initial[targetIndex + deleteCount];
+  const replacementTokens = Array.from(
+    { length: rng.integer(1, 3) },
+    (_, index) => `commute-replacement-${trialIndex}-${index}`
+  );
   const witnessTokens = Array.from(
     { length: rng.integer(1, 3) },
     (_, index) => `commute-witness-${trialIndex}-${index}`
   );
-  const insertedToken = `commute-insert-${trialIndex}`;
 
   const run = (commuterID, witnessPrefix, label) => {
     const witnesses = [];
@@ -1167,31 +1260,29 @@ function checkTransportStutter(ListClass, trace, trialSeed, trialIndex) {
       witnesses.push({ token, update, bucket: structuralBucket(update) });
     }
 
-    // Keep the old live-gap lowering only as a diagnostic reference. The
-    // transport-stutter oracle compares the two delete-first branches below.
+    // History A: insert the replacement run immediately before the still-live
+    // target range, then delete exactly those captured target identities.
     const insertFirstAuthor = clone(commuterID);
-    const beforeDeletion = insertFirstAuthor.insert(targetIndex, insertedToken);
-    const deletionsAfter = targets.map((target) =>
-      insertFirstAuthor.delete(insertFirstAuthor.values.indexOf(target))
+    const insertionsBeforeDeletion = replacementTokens.map((token, index) =>
+      insertFirstAuthor.insert(targetIndex + index, token)
     );
+    const deletionsAfter = targets.map((target) => {
+      const index = insertFirstAuthor.values.indexOf(target);
+      if (index === -1) throw new Error(`Commutation target ${target} disappeared`);
+      return insertFirstAuthor.delete(index);
+    });
 
-    // Delete the target, then insert at its former visible index.
+    // History B: delete the same target identities first, then insert the same
+    // run at the resulting visible gap. There is deliberately no splice API or
+    // transport/publication signal in either history.
     const deleteFirstAuthor = clone(commuterID);
-    const deletionsBefore = targets.map(() =>
-      deleteFirstAuthor.delete(targetIndex)
-    );
-    const afterDeletion = deleteFirstAuthor.insert(targetIndex, insertedToken);
-
-    // Same document actions and observations, but insert an otherwise inert
-    // transport handoff between them. It must not change the generated op.
-    const deleteFirstAfterHandoffAuthor = clone(commuterID);
-    const deletionsBeforeHandoff = targets.map(() =>
-      deleteFirstAfterHandoffAuthor.delete(targetIndex)
-    );
-    deleteFirstAfterHandoffAuthor.simulateTransportHandoff();
-    const afterDeletionAndHandoff = deleteFirstAfterHandoffAuthor.insert(
-      targetIndex,
-      insertedToken
+    const deletionsBefore = targets.map((target) => {
+      const index = deleteFirstAuthor.values.indexOf(target);
+      if (index === -1) throw new Error(`Commutation target ${target} disappeared`);
+      return deleteFirstAuthor.delete(index);
+    });
+    const insertionsAfterDeletion = replacementTokens.map((token, index) =>
+      deleteFirstAuthor.insert(targetIndex + index, token)
     );
 
     const merge = (suffix, branchUpdates) => {
@@ -1202,20 +1293,15 @@ function checkTransportStutter(ListClass, trace, trialSeed, trialIndex) {
     };
     return {
       insertThenDelete: merge("insert-delete", [
-        beforeDeletion,
+        ...insertionsBeforeDeletion,
         ...deletionsAfter,
       ]),
       deleteThenInsert: merge("delete-insert", [
         ...deletionsBefore,
-        afterDeletion,
+        ...insertionsAfterDeletion,
       ]),
-      deleteThenHandoffThenInsert: merge("delete-handoff-insert", [
-        ...deletionsBeforeHandoff,
-        afterDeletionAndHandoff,
-      ]),
-      insertFirstBucket: structuralBucket(beforeDeletion),
-      deleteFirstBucket: structuralBucket(afterDeletion),
-      deleteFirstAfterHandoffBucket: structuralBucket(afterDeletionAndHandoff),
+      insertFirstBucket: structuralBucket(insertionsBeforeDeletion[0]),
+      deleteFirstBucket: structuralBucket(insertionsAfterDeletion[0]),
       witnessBuckets: witnesses.map(({ bucket }) => bucket),
     };
   };
@@ -1238,134 +1324,20 @@ function checkTransportStutter(ListClass, trace, trialSeed, trialIndex) {
       ),
     },
   ];
+  const runIsAdjacent = (values) => {
+    const start = values.indexOf(replacementTokens[0]);
+    return start !== -1 && equal(
+      values.slice(start, start + replacementTokens.length),
+      replacementTokens
+    );
+  };
   const divergent = assignments.filter(({ result }) =>
-    !equal(result.deleteThenInsert, result.deleteThenHandoffThenInsert) ||
-    result.deleteFirstBucket !== result.deleteFirstAfterHandoffBucket
+    !equal(result.insertThenDelete, result.deleteThenInsert) ||
+    !runIsAdjacent(result.insertThenDelete) ||
+    !runIsAdjacent(result.deleteThenInsert)
   );
   if (divergent.length === 0) return null;
-  return failure("transport-stutter", trace, {
-    trialSeed,
-    trialIndex,
-    commandIndex: trace.commands.length,
-    predecessor,
-    targets,
-    deleteCount,
-    successor,
-    targetIndex,
-    insertedToken,
-    witnessTokens,
-    assignments,
-    expected: "with document actions, observations, IDs, and witnesses fixed, inserting a transport handoff between delete and insert changes neither the emitted bucket nor the final visible order",
-  });
-}
-
-function checkSpliceLoweringEquivalence(ListClass, trace, trialSeed, trialIndex) {
-  const rng = makeRng(trialSeed);
-  const { initial, clone } = settledExtension(ListClass, trace);
-  if (initial.length === 0) return null;
-  const targetIndex = rng.integer(0, initial.length - 1);
-  const deleteCount = rng.integer(1, Math.min(3, initial.length - targetIndex));
-  const targets = initial.slice(targetIndex, targetIndex + deleteCount);
-  const predecessor = targetIndex === 0 ? START : initial[targetIndex - 1];
-  const successor = targetIndex + deleteCount === initial.length
-    ? END
-    : initial[targetIndex + deleteCount];
-  const replacementTokens = Array.from(
-    { length: rng.integer(1, 3) },
-    (_, index) => `splice-replacement-${trialIndex}-${index}`
-  );
-  const witnessTokens = Array.from(
-    { length: rng.integer(1, 3) },
-    (_, index) => `splice-witness-${trialIndex}-${index}`
-  );
-
-  const run = (replacementID, witnessPrefix) => {
-    const witnesses = witnessTokens.map((token, index) => {
-      const author = clone(`${witnessPrefix}-${trialIndex}-${index}`);
-      return author.insert(targetIndex, token);
-    });
-
-    // Reference lowering: create the replacement run while every target is
-    // live, then delete the targets by their shifted visible identities.
-    const reference = clone(replacementID);
-    const referenceUpdates = replacementTokens.map((token, index) =>
-      reference.insert(targetIndex + index, token)
-    );
-    for (const target of targets) {
-      referenceUpdates.push(reference.delete(reference.values.indexOf(target)));
-    }
-
-    // API lowering: one declared splice captures the same pre-edit gap and
-    // target identities. It is allowed to batch the ordinary primitives.
-    const declared = clone(replacementID);
-    const spliceUpdate = declared.splice(targetIndex, deleteCount, replacementTokens);
-    if (spliceUpdate === null) {
-      return { unsupported: true };
-    }
-
-    const merge = (suffix, updates) => {
-      const merged = clone(`merge-splice-${trialIndex}-${replacementID}-${suffix}`);
-      for (const witness of witnesses) merged.receive(witness);
-      for (const update of updates) merged.receive(update);
-      return merged.values;
-    };
-    const referenceResult = merge("reference", referenceUpdates);
-    const spliceResult = merge("declared", [spliceUpdate]);
-    const referencePrimitives = referenceUpdates.flatMap(extractPrimitives);
-    const splicePrimitives = extractPrimitives(spliceUpdate);
-    const expectedPrimitiveTypes = [
-      ...replacementTokens.map(() => "insert"),
-      ...targets.map(() => "delete"),
-    ];
-    const primitiveShapeValid = [referencePrimitives, splicePrimitives]
-      .every((primitives) =>
-        equal(primitives.map((primitive) => primitive.type), expectedPrimitiveTypes)
-      );
-    const runIsAdjacent = (values) => {
-      const start = values.indexOf(replacementTokens[0]);
-      return start !== -1 && equal(
-        values.slice(start, start + replacementTokens.length),
-        replacementTokens
-      );
-    };
-    return {
-      unsupported: false,
-      referenceResult,
-      spliceResult,
-      referenceFirstBucket: structuralBucket(referenceUpdates[0]),
-      spliceFirstBucket: structuralBucket(spliceUpdate),
-      referencePrimitives,
-      splicePrimitives,
-      primitiveSequenceEqual:
-        JSON.stringify(referencePrimitives) === JSON.stringify(splicePrimitives),
-      expectedPrimitiveTypes,
-      primitiveShapeValid,
-      referenceAdjacent: runIsAdjacent(referenceResult),
-      spliceAdjacent: runIsAdjacent(spliceResult),
-    };
-  };
-
-  const assignments = [
-    {
-      label: "replacement IDs before witnesses",
-      result: run(`a-splice-${trialIndex}`, "z-splice-witness"),
-    },
-    {
-      label: "replacement IDs after witnesses",
-      result: run(`z-splice-${trialIndex}`, "a-splice-witness"),
-    },
-  ];
-  const divergent = assignments.some(({ result }) =>
-    result.unsupported ||
-    !equal(result.referenceResult, result.spliceResult) ||
-    result.referenceFirstBucket !== result.spliceFirstBucket ||
-    !result.primitiveShapeValid ||
-    !result.primitiveSequenceEqual ||
-    !result.referenceAdjacent ||
-    !result.spliceAdjacent
-  );
-  if (!divergent) return null;
-  return failure("splice-lowering-equivalence", trace, {
+  return failure("insert-delete-commutation", trace, {
     trialSeed,
     trialIndex,
     commandIndex: trace.commands.length,
@@ -1377,141 +1349,7 @@ function checkSpliceLoweringEquivalence(ListClass, trace, trialSeed, trialIndex)
     replacementTokens,
     witnessTokens,
     assignments,
-    expected: "a declared splice and insert-run-before-delete lowering emit the same complete primitive sequence, converge to the same visible order, and keep the replacement run adjacent",
-  });
-}
-
-/**
- * Generalized D1: the same locally visible post-delete state cannot infer
- * whether an insertion is ordinary current-gap content or a replacement in
- * the deleted target's historical slot. A late RO=target insertion makes the
- * two valid meanings observable without permitting either branch to reorder.
- */
-function checkIntentBoundary(ListClass, trace, trialSeed, trialIndex) {
-  const rng = makeRng(trialSeed);
-  const { initial, clone } = settledExtension(ListClass, trace);
-  const gap = rng.integer(0, initial.length);
-  const targetToken = `intent-target-${trialIndex}`;
-  const currentToken = `intent-current-${trialIndex}`;
-  const lateToken = `intent-late-ro-${trialIndex}`;
-  const editToken = `intent-edit-${trialIndex}`;
-
-  const run = (label, lateID, editID, currentID) => {
-    const targetAuthor = clone(`q-intent-target-${trialIndex}-${label}`);
-    const target = targetAuthor.insert(gap, targetToken);
-
-    // X is authored from the ghost-free current gap.
-    const currentAuthor = clone(currentID);
-    const current = currentAuthor.insert(gap, currentToken);
-
-    // M saw the target live and keeps RO=target, but is unknown to the editor.
-    const lateAuthor = clone(lateID);
-    lateAuthor.receive(target);
-    const late = lateAuthor.insert(gap, lateToken);
-
-    // Ordinary branch: delete the target and insert in the projected gap.
-    const ordinaryAuthor = clone(editID);
-    ordinaryAuthor.receive(target);
-    const deletion = ordinaryAuthor.delete(gap);
-    const ordinary = ordinaryAuthor.insert(gap, editToken);
-
-    // Replacement branch: canonical lowering of explicit intent. Insert in
-    // the target's live slot, then delete the captured target.
-    const replacementAuthor = clone(editID);
-    replacementAuthor.receive(target);
-    const replacement = replacementAuthor.insert(gap, editToken);
-    const replacementDelete = replacementAuthor.delete(gap + 1);
-
-    const replay = (suffix, updates) => {
-      const merged = clone(`merge-intent-${trialIndex}-${label}-${suffix}`);
-      for (const update of updates) merged.receive(update);
-      return merged.values;
-    };
-
-    const ordinaryBeforeLate = replay("ordinary-before-late", [
-      target, current, deletion, ordinary,
-    ]);
-    const ordinaryLateLast = replay("ordinary-late-last", [
-      target, current, deletion, ordinary, late,
-    ]);
-    const ordinaryLateFirst = replay("ordinary-late-first", [
-      current, target, late, deletion, ordinary,
-    ]);
-    const replacementBeforeLate = replay("replacement-before-late", [
-      target, current, replacement, replacementDelete,
-    ]);
-    const replacementLateLast = replay("replacement-late-last", [
-      target, current, replacement, replacementDelete, late,
-    ]);
-    const replacementLateFirst = replay("replacement-late-first", [
-      current, target, late, replacement, replacementDelete,
-    ]);
-
-    const removeLate = (values) => removeToken(values, lateToken);
-    const ordinaryStable = equal(
-      ordinaryBeforeLate,
-      removeLate(ordinaryLateLast)
-    );
-    const replacementStable = equal(
-      replacementBeforeLate,
-      removeLate(replacementLateLast)
-    );
-    const ordinaryBucket = structuralBucket(ordinary);
-    const replacementBucket = structuralBucket(replacement);
-    const currentBucket = structuralBucket(current);
-    const lateBucket = structuralBucket(late);
-
-    return {
-      label,
-      ordinaryBeforeLate,
-      ordinaryLateLast,
-      ordinaryLateFirst,
-      replacementBeforeLate,
-      replacementLateLast,
-      replacementLateFirst,
-      ordinaryBucket,
-      replacementBucket,
-      currentBucket,
-      lateBucket,
-      pass:
-        ordinaryBucket === currentBucket &&
-        replacementBucket === lateBucket &&
-        ordinaryBucket !== replacementBucket &&
-        ordinaryStable &&
-        replacementStable &&
-        equal(ordinaryLateLast, ordinaryLateFirst) &&
-        equal(replacementLateLast, replacementLateFirst),
-    };
-  };
-
-  const assignments = [
-    run(
-      "late-before-edit-before-current",
-      `a-intent-late-${trialIndex}`,
-      `m-intent-edit-${trialIndex}`,
-      `z-intent-current-${trialIndex}`
-    ),
-    run(
-      "current-before-edit-before-late",
-      `z-intent-late-${trialIndex}`,
-      `m-intent-edit-${trialIndex}`,
-      `a-intent-current-${trialIndex}`
-    ),
-  ];
-  if (assignments.every(({ pass }) => pass)) return null;
-  return failure("intent-boundary", trace, {
-    trialSeed,
-    trialIndex,
-    commandIndex: trace.commands.length,
-    gap,
-    predecessor: gap === 0 ? START : initial[gap - 1],
-    successor: gap === initial.length ? END : initial[gap],
-    targetToken,
-    currentToken,
-    lateToken,
-    editToken,
-    assignments,
-    expected: "ordinary insertion uses the current projected bucket, declared replacement uses the target's captured bucket, and late RO=target delivery reorders neither branch under either tested causal schedule",
+    expected: "without an intervening synchronization, inserting a run immediately before a target range and then deleting that range has the same visible merge as deleting the range and inserting the run at its former gap",
   });
 }
 
@@ -1539,23 +1377,24 @@ function formatCommand(command) {
 function selected(options, sensor) {
   if (options.sensor !== null) return options.sensor === sensor;
   if (options.profile === "all") return true;
-  const bugs = new Set([
+  const core = new Set([
     "ghost-neutrality",
     "staged-ghost-neutrality",
+    "insert-delete-commutation",
   ]);
   const controls = new Set([
     "local-ghost-neutrality",
-    "splice-lowering-equivalence",
-    "intent-boundary",
     "referenced-tombstone",
     "reverse-ro-buckets",
+    "origin-forest-order",
     "step-projection",
     "forward-non-interleaving",
     "convergence",
+    "snapshot-roundtrip",
   ]);
-  if (options.profile === "published-bugs") return bugs.has(sensor);
+  if (options.profile === "core") return core.has(sensor);
   if (options.profile === "controls") return controls.has(sensor);
-  return bugs.has(sensor) || controls.has(sensor);
+  return core.has(sensor) || controls.has(sensor);
 }
 
 async function main() {
@@ -1572,15 +1411,15 @@ async function main() {
     ["ghost-neutrality", 0],
     ["staged-ghost-neutrality", 0],
     ["local-ghost-neutrality", 0],
-    ["transport-stutter", 0],
-    ["splice-lowering-equivalence", 0],
-    ["intent-boundary", 0],
+    ["insert-delete-commutation", 0],
     ["referenced-tombstone", 0],
     ["reverse-ro-buckets", 0],
+    ["origin-forest-order", 0],
     ["step-projection", 0],
     ["forward-non-interleaving", 0],
     ["backward-non-interleaving", 0],
     ["convergence", 0],
+    ["snapshot-roundtrip", 0],
   ]);
   const examples = [];
   const record = (found) => {
@@ -1596,6 +1435,8 @@ async function main() {
     if (selected(options, "forward-non-interleaving")) record(checkForwardNonInterleaving(trace));
     if (selected(options, "backward-non-interleaving")) record(checkBackwardNonInterleaving(trace));
     if (selected(options, "convergence")) record(checkConvergence(trace));
+    if (selected(options, "origin-forest-order")) record(checkOriginForestOrder(trace));
+    if (selected(options, "snapshot-roundtrip")) record(checkSnapshotRoundTrip(ListClass, trace));
     if (selected(options, "ghost-neutrality")) {
       for (let trial = 0; trial < options.ghostTrials; trial++) {
         record(replayWithInvisibleGhost(ListClass, trace, `${traceSeed}/ghost/${trial}`, trial));
@@ -1621,32 +1462,12 @@ async function main() {
         ));
       }
     }
-    if (selected(options, "transport-stutter")) {
+    if (selected(options, "insert-delete-commutation")) {
       for (let trial = 0; trial < options.commutationTrials; trial++) {
-        record(checkTransportStutter(
-          ListClass,
-          trace,
-          `${traceSeed}/transport-stutter/${trial}`,
-          trial
-        ));
-      }
-    }
-    if (selected(options, "splice-lowering-equivalence")) {
-      for (let trial = 0; trial < options.commutationTrials; trial++) {
-        record(checkSpliceLoweringEquivalence(
+        record(checkInsertDeleteCommutation(
           ListClass,
           trace,
           `${traceSeed}/commutation/${trial}`,
-          trial
-        ));
-      }
-    }
-    if (selected(options, "intent-boundary")) {
-      for (let trial = 0; trial < options.commutationTrials; trial++) {
-        record(checkIntentBoundary(
-          ListClass,
-          trace,
-          `${traceSeed}/intent-boundary/${trial}`,
           trial
         ));
       }
@@ -1718,14 +1539,14 @@ export {
   buildObservedOrder,
   checkBackwardNonInterleaving,
   checkConvergence,
+  checkOriginForestOrder,
+  checkSnapshotRoundTrip,
   checkForwardNonInterleaving,
   checkReverseROBuckets,
   checkLocalGhostNeutrality,
   checkStagedGhostNeutrality,
   checkReferencedTombstone,
-  checkTransportStutter,
-  checkSpliceLoweringEquivalence,
-  checkIntentBoundary,
+  checkInsertDeleteCommutation,
   checkStepProjection,
   generateTrace,
   replayWithInvisibleGhost,

@@ -3,36 +3,25 @@
 // the observed-order closure used by PR #36's method.
 
 import assert from "node:assert/strict";
-import { CRuntime } from "@collabs/collabs";
 import { FugueMaxSimple as PublishedFugueMax } from "fugue-max-canonical";
 import { FugueMaxSimple as CurrentFugueMax } from "fugue-max-simple";
 import { FugueSimple } from "fugue-simple";
 import {
   checkBackwardNonInterleaving,
-  checkSpliceLoweringEquivalence,
-  checkIntentBoundary,
   checkForwardNonInterleaving,
+  checkInsertDeleteCommutation,
   checkLocalGhostNeutrality,
   checkReferencedTombstone,
   checkReverseROBuckets,
+  checkOriginForestOrder,
+  checkSnapshotRoundTrip,
   checkStagedGhostNeutrality,
-  checkTransportStutter,
   generateTrace,
   replayWithInvisibleGhost,
-  structuralBucket,
 } from "./fuzz_tombstone_properties.js";
 
 const START = "<start>";
 const END = "<end>";
-
-function testDoc(replicaID, savedState = null) {
-  const runtime = new CRuntime({ debugReplicaID: replicaID });
-  const sends = [];
-  runtime.on("Send", ({ message }) => sends.push(new Uint8Array(message)));
-  const list = runtime.registerCollab("array", (init) => new CurrentFugueMax(init));
-  if (savedState !== null) runtime.load(savedState);
-  return { runtime, list, sends };
-}
 
 function character(token, leftOrigin = START, rightOrigin = END) {
   return [token, { token, leftOrigin, rightOrigin }];
@@ -155,6 +144,30 @@ function synthetic(characters, logs) {
   assert.equal(checkBackwardNonInterleaving(differentOrigins), null);
 }
 
+// Reverse sorting applies to forest ROOTS, not all same-LO items. B remains
+// in the metadata even though it is deleted from both final visible states.
+{
+  const make = (state, tombstoneRO = false) => {
+    const characters = [
+      character("A"), character("B", "A"),
+      character("C", "B"), character("D", "B"),
+      character("X", "A", "C"), character("Y", "A", "D"),
+    ].map(([token, info]) => [token, {
+      ...info,
+      encodedRightOrigin: tombstoneRO && (token === "X" || token === "Y")
+        ? "B" : info.rightOrigin,
+    }]);
+    return synthetic(characters, new Map([["r0", [event(state)]]]));
+  };
+  assert.equal(checkOriginForestOrder(make(["A", "Y", "X", "C", "D"])), null);
+  assert.equal(checkOriginForestOrder(make(["A", "X", "C", "Y", "D"]))?.sensor,
+    "origin-forest-order");
+  // Published X/Y with RO=B are internal to B's forest tree, not roots
+  // with external ROs C/D. Either same-RO ID order is valid for this sensor.
+  assert.equal(checkOriginForestOrder(make(["A", "X", "Y", "C", "D"], true)), null);
+  assert.equal(checkOriginForestOrder(make(["A", "Y", "X", "C", "D"], true)), null);
+}
+
 // Integration smoke test: an independently generated arbitrary trace and an
 // independently chosen ghost cut rediscover published FugueMax's root case.
 {
@@ -226,40 +239,23 @@ function synthetic(characters, logs) {
     0
   ), null);
 
-  // N7 holds author identities fixed and compares two lowerings of one
-  // declared replacement. Published FugueMax has no explicit replacement
-  // boundary. The candidate's splice lowering must equal insert-before-delete
-  // over the same arbitrary settled prefix and concurrent witnesses.
-  assert.equal(checkSpliceLoweringEquivalence(
+  // The second primary law was previously generated but never asserted. Raw
+  // insert-then-delete and delete-then-insert at the same adjacent gap must
+  // remain equivalent against the same concurrent witnesses. Published
+  // FugueMax preserves the old B bucket; the current next-live projection does
+  // not, so this is also a mutation test for the proposed simple repair.
+  assert.equal(checkInsertDeleteCommutation(
     PublishedFugueMax,
     trace,
     `${seed}/commutation/0`,
     0
-  )?.sensor, "splice-lowering-equivalence");
-  assert.equal(checkSpliceLoweringEquivalence(
+  ), null);
+  assert.equal(checkInsertDeleteCommutation(
     CurrentFugueMax,
     generateTrace(CurrentFugueMax, seed, options),
     `${seed}/commutation/0`,
     0
-  ), null);
-  assert.equal(checkTransportStutter(
-    CurrentFugueMax,
-    generateTrace(CurrentFugueMax, seed, options),
-    `${seed}/transport-stutter/0`,
-    0
-  ), null);
-  assert.equal(checkIntentBoundary(
-    PublishedFugueMax,
-    trace,
-    `${seed}/intent-boundary/0`,
-    0
-  )?.sensor, "intent-boundary");
-  assert.equal(checkIntentBoundary(
-    CurrentFugueMax,
-    generateTrace(CurrentFugueMax, seed, options),
-    `${seed}/intent-boundary/0`,
-    0
-  ), null);
+  )?.sensor, "insert-delete-commutation");
 
   // The outer-bucket clause is the opposite kind of check: published
   // FugueMax must preserve descending RO buckets over the same arbitrary base.
@@ -277,26 +273,27 @@ function synthetic(characters, logs) {
   )?.sensor, "reverse-ro-buckets");
 }
 
-// Splice intent is fully lowered to ordinary immutable operations before the
-// transport sees it. No publication watermark or device-local semantic state
-// is needed, and the resulting snapshot survives an ordinary restart.
+// Snapshot checking must consume arbitrary histories too. This independently
+// generated history exposes next-live's new same-sender sibling ties; the
+// published implementation passes this particular history (not every snapshot
+// history: the wider search also found separate baseline restoration failures).
 {
-  const base = testDoc("base");
-  base.runtime.transact(() => base.list.insert(0, "A", "B"));
-  const baseSave = base.runtime.save();
+  const seed = "next-live-independent-review/trace/0";
+  const options = { clients: 4, steps: 70 };
+  assert.equal(checkSnapshotRoundTrip(
+    PublishedFugueMax, generateTrace(PublishedFugueMax, seed, options)
+  ), null);
+  assert.equal(checkSnapshotRoundTrip(
+    CurrentFugueMax, generateTrace(CurrentFugueMax, seed, options)
+  )?.sensor, "snapshot-roundtrip");
+}
 
-  const reference = testDoc("replacement", baseSave);
-  reference.runtime.transact(() => reference.list.insert(1, "C"));
-  const referenceBucket = structuralBucket(reference.sends.at(-1));
-  reference.runtime.transact(() => reference.list.delete(2));
-
-  const declared = testDoc("replacement", baseSave);
-  declared.runtime.transact(() => declared.list.splice(1, 1, "C"));
-  assert.equal(structuralBucket(declared.sends.at(-1)), referenceBucket);
-  assert.deepEqual([...declared.list.values()], ["A", "C"]);
-
-  const restored = testDoc("replacement-after-restart", declared.runtime.save());
-  assert.deepEqual([...restored.list.values()], ["A", "C"]);
+{
+  const seed = "next-live-ro-review/trace/3";
+  const options = { clients: 4, steps: 70 };
+  assert.equal(checkOriginForestOrder(generateTrace(PublishedFugueMax, seed, options)), null);
+  assert.equal(checkOriginForestOrder(generateTrace(CurrentFugueMax, seed, options))?.sensor,
+    "origin-forest-order");
 }
 
 console.log("generalized tombstone fuzzer: checker tests passed");

@@ -1,0 +1,7 @@
+name = "newfugue"
+version = "0.1.0"
+defaultTargets = ["NewFugue"]
+
+[[lean_lib]]
+name = "NewFugue"
+globs = ["NewFugue.*"]
